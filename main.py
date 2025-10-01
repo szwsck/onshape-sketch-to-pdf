@@ -1,107 +1,140 @@
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
+import asyncio
+from collections import namedtuple
 
-import onshape_api
-from onshape_api import create_drawing
-from tqdm import tqdm
+from pick import pick
 
-document_id = '0e86e7bb638c6b05d6c10da1'
+from api_utils import _get_json, _get_blob, _post, _delete
+
+Document = namedtuple('Document', ['id', 'name'])
+Workspace = namedtuple('Workspace', ['id', 'name'])
+PartStudio = namedtuple('PartStudio', ['id', 'name'])
+Sketch = namedtuple('Sketch', ['id', 'name'])
+Drawing = namedtuple('Drawing', ['id', 'name'])
 
 
-def process_panel(workspace_id, partstudio_id, sketch_id, panel_name, pbar):
-    # Step 1: Create drawing
-    drawing = create_drawing(document_id, workspace_id, panel_name)
-    pbar.set_postfix_str("Created drawing")
-    pbar.update(1)
+async def export_sketch_to_pdf(document_id, workspace_id, part_studio_id, sketch_id, pdf_name):
+    payload = {
+        "drawingName": pdf_name,
+        "size": "A0"
+    }
+    drawing = _post(f"/drawings/d/{document_id}/w/{workspace_id}/create", payload)
+    print(f"{pdf_name}: Created drawing '{pdf_name}' with ID {drawing['id']}")
 
-    # Step 2: Add view to drawing and wait for completion
-    modification_id = onshape_api.add_view_to_drawing(
-        document_id, workspace_id, drawing['id'], partstudio_id, sketch_id
-    )['id']
-    pbar.set_postfix_str("Requested to add sketch to drawing...")
-    pbar.update(1)
+    payload = {
+        "description": "Description string.",
+        "jsonRequests": [
+            {
+                "messageName": "onshapeCreateViews",
+                "formatVersion": "2021-01-01",
+                "views": [{
+                    "reference": {"elementId": part_studio_id, "sketchIds": [sketch_id], "isSketchOnly": True},
+                    "orientation": "front",
+                    "scale": {"scaleSource": "Custom", "numerator": 1, "denumerator": 1},
+                    "viewType": "TopLevel",
+                    "position": {"x": 23, "y": 16} # approx middle of A0 paper in inches
+                }]
+            }
+        ]}
+    modification_id = _post(f"/drawings/d/{document_id}/w/{workspace_id}/e/{drawing['id']}/modify", payload)['id']
+
     for _ in range(10):
-        modification_status = onshape_api.get_modification(modification_id)
+        modification_status = _get_json(f"/drawings/modify/status/{modification_id}")
         if modification_status['requestState'] == 'DONE':
             break
-        time.sleep(1)
+        await asyncio.sleep(1)
     else:
         raise TimeoutError("Timed out while adding sketch to drawing")
-    pbar.set_postfix_str("Added sketch to drawing")
-    pbar.update(1)
+    print(f"{pdf_name}: Added view of sketch to drawing")
 
-    # Step 3: Translate to PDF and wait for completion
-    translation_id = onshape_api.translate_to_pdf(document_id, workspace_id, drawing['id'])['id']
-    pbar.set_postfix_str("Requested to create PDF blob of drawing...")
-    pbar.update(1)
+    payload = {"formatName": "PDF"}
+    translation_id = _post(f"/drawings/d/{document_id}/w/{workspace_id}/e/{drawing['id']}/translations", payload)['id']
     for _ in range(10):
-        translation = onshape_api.get_translation(translation_id)
+        translation = _get_json(f"/translations/{translation_id}")
         if translation['requestState'] == 'DONE':
             blob_id = translation["resultElementIds"][0]
             break
-        time.sleep(1)
+        await asyncio.sleep(1)
     else:
         raise TimeoutError("Timed out while translating to PDF blob")
-    pbar.set_postfix_str("Created PDF")
-    pbar.update(1)
+    print(f"{pdf_name}: Translated drawing to PDF format with blob ID {blob_id}")
 
-    # Step 4: Download PDF
-    blob = onshape_api.get_blob(document_id, workspace_id, blob_id)
-    filename = f'out/{panel_name}.pdf'
+    blob = _get_blob(f"/blobelements/d/{document_id}/w/{workspace_id}/e/{blob_id}")
+    filename = f'out/{pdf_name}.pdf'
     with open(filename, 'wb') as f:
         f.write(blob)
-    pbar.set_postfix_str(f"Saved PDF to {filename}")
-    pbar.update(1)
+    print(f"{pdf_name}: Downloaded PDF to {filename}")
 
-    # Step 5: Cleanup - delete blob
-    onshape_api.delete_element(document_id, workspace_id, blob_id)
-    pbar.set_postfix_str("Deleted blob")
-    pbar.update(1)
+    _delete(f"/elements/d/{document_id}/w/{workspace_id}/e/{blob_id}")
+    print(f"{pdf_name}: Deleted temporary blob {blob_id}")
 
-    # Step 6: Cleanup - delete drawing
-    onshape_api.delete_element(document_id, workspace_id, drawing['id'])
-    pbar.set_postfix_str("Completed")
-    pbar.update(1)
+    _delete(f"/elements/d/{document_id}/w/{workspace_id}/e/{drawing['id']}")
+    print(f"{pdf_name}: Deleted temporary drawing {drawing['id']}")
 
 
-def main():
-    print("Initializing...")
-    workspaces = onshape_api.list_workspaces(document_id)
-    if len(workspaces) != 1:
-        raise Exception(f"Expected 1 workspace, got {len(workspaces)}")
-    workspace_id = workspaces[0]['id']
-    print("✓ Found workspace")
+def get_document() -> Document:
+    response = _get_json(f"/documents")
+    documents = [Document(item['id'], item['name']) for item in response['items']]
+    if len(documents) == 0:
+        print("No documents found")
+        sys.exit(1)
 
-    elements = onshape_api.list_elements(document_id, workspace_id)
-    part_studios = [e for e in elements if e['elementType'] == 'PARTSTUDIO']
-    if len(part_studios) != 1:
-        raise Exception(f"Expected 1 part studio, got {len(part_studios)}")
-    part_studio_id = part_studios[0]['id']
-    print("✓ Found part studio")
+    options = [d.name for d in documents]
+    if len(options) == 1:
+        return documents[0]
 
-    features = onshape_api.list_features(document_id, workspace_id, part_studio_id)
-    sketches = [f for f in features if f['btType'] == 'BTMSketch-151']
-    panel_sketches = [s for s in sketches if s['name'].startswith('Panel ')]
-    print(f"✓ Found {len(panel_sketches)} panel sketches")
+    return documents[pick(options, title="Choose document:")[1]]
 
-    with ThreadPoolExecutor(max_workers=len(panel_sketches)) as executor:
-        # Submit all sketch processing tasks with their corresponding progress bars
-        futures = []
-        for i, sketch in enumerate(panel_sketches):
-            panel_name = sketch['name'].removeprefix('Panel ')
-            # Create a progress bar with fixed position that stays on screen
-            pbar = tqdm(
-                total=8,
-                desc=f"Panel {panel_name}",
-                bar_format='{desc}: |{bar:8}| {n_fmt}/{total_fmt} {postfix}',
-            )
-            futures.append(
-                executor.submit(process_panel, workspace_id, part_studio_id, sketch['featureId'],
-                                panel_name, pbar)
-            )
 
-        for future in as_completed(futures):
-            future.result()
+def get_workspace(document_id) -> Workspace:
+    response = _get_json(f"/documents/d/{document_id}/workspaces")
+    workspaces = [Workspace(item['id'], item['name']) for item in response]
+
+    options = [w.name for w in workspaces]
+    if len(options) == 1:
+        return workspaces[0]
+
+    return workspaces[pick(options, title="Choose workspace:")[1]]
+
+
+def get_part_studio(document_id, workspace_id) -> PartStudio:
+    elements = _get_json(f"/documents/d/{document_id}/w/{workspace_id}/elements")
+    part_studios = [PartStudio(e['id'], e['name']) for e in elements if e['elementType'] == 'PARTSTUDIO']
+
+    options = [p.name for p in part_studios]
+    if len(options) == 1:
+        return part_studios[0]
+
+    return part_studios[pick(options, title="Choose part studio:")[1]]
+
+
+def get_sketches(document_id, workspace_id, part_studio_id):
+    response = _get_json(f"/partstudios/d/{document_id}/w/{workspace_id}/e/{part_studio_id}/features")
+    sketches = [Sketch(f['featureId'], f['name']) for f in response['features'] if f['btType'] == 'BTMSketch-151']
+
+    options = [s.name for s in sketches]
+    if len(options) == 1:
+        return [sketches[0]]
+
+    selection = pick(
+        options,
+        title="Choose sketches to export:",
+        multiselect=True,
+        min_selection_count=1
+    )
+    selected_sketches = [sketches[s[1]] for s in selection]
+    return selected_sketches
+
+
+async def main():
+    document = get_document()
+    workspace = get_workspace(document.id)
+    part_studio = get_part_studio(document.id, workspace.id)
+    sketches = get_sketches(document.id, workspace.id, part_studio.id)
+
+    tasks = (export_sketch_to_pdf(document.id, workspace.id, part_studio.id, s.id, s.name) for s in sketches)
+    await asyncio.gather(*tasks)
+
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

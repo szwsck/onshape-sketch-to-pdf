@@ -1,9 +1,9 @@
 [project]
-name = "onshape-pattern-exporter"
+name = "onshape-sketch-to-pdf"
 version = "0.1.0"
-description = "Add your description here"
+description = "Script for exporting sketches from OnShape CAD documents to PDF files."
 requires-python = ">=3.13"
 dependencies = [
+    "pick>=2.4.0",
     "requests>=2.32.5",
-    "tqdm>=4.66.1",
 ]
